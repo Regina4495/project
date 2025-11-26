@@ -1,0 +1,173 @@
+from flask import Flask, request, jsonify, send_from_directory
+import jwt
+import datetime
+import mysql.connector
+import bcrypt
+import uuid
+import os
+from flask_cors import CORS
+
+# ------------------ Flask App ------------------
+app = Flask(__name__)
+CORS(app)
+
+SECRET_KEY = "secretkey123"
+
+# ------------------ DB Connection ------------------
+def get_db_connection():
+    return mysql.connector.connect(
+        host="localhost",
+        user="root",
+        password="",
+        database="tasks"
+    )
+
+# ------------------ Upload Folder ------------------
+UPLOAD_FOLDER = r"C:\Users\regin\OneDrive\Desktop\images"
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+# ------------------ REGISTER USER API ------------------
+@app.route('/register', methods=['POST'])
+def register():
+    # Use form for file upload
+    firstName = request.form.get("firstName")
+    lastName = request.form.get("lastName")
+    role = request.form.get("role")
+    email = request.form.get("email")
+    mobile = request.form.get("mobile")
+    gender = request.form.get("gender")
+    address = request.form.get("address")
+    pincode = request.form.get("pincode")
+    password = request.form.get("password")
+
+    required_fields = [firstName, lastName, role, email, mobile, gender, address, pincode, password]
+    if not all(required_fields):
+        return jsonify({"message": "All fields required"}), 400
+
+    hashed_pw = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+    user_id = str(uuid.uuid4())
+
+    # Handle image file
+    image = request.files.get("image")
+    image_filename = None
+    if image:
+        image_filename = f"{uuid.uuid4()}_{image.filename}"
+        image.save(os.path.join(UPLOAD_FOLDER, image_filename))
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute("""
+            INSERT INTO users (user_id, firstName, lastName, role, email, mobile, gender, address, pincode, password, image)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        """, (
+            user_id, firstName, lastName, role, email, mobile, gender, address, pincode, hashed_pw, image_filename
+        ))
+        conn.commit()
+        return jsonify({"message": "User registered successfully", "user_id": user_id}), 201
+    except mysql.connector.IntegrityError:
+        return jsonify({"message": "Email already exists"}), 400
+    finally:
+        cursor.close()
+        conn.close()
+
+# ------------------ LOGIN API ------------------
+@app.route('/login', methods=['POST'])
+def login():
+    data = request.get_json()
+    email = data.get('email')
+    password = data.get('password')
+
+    if not email or not password:
+        return jsonify({"message": "Email and password required"}), 400
+
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    cursor.execute("SELECT * FROM users WHERE email=%s", (email,))
+    user = cursor.fetchone()
+    cursor.close()
+    conn.close()
+
+    if not user or not bcrypt.checkpw(password.encode('utf-8'), user['password'].encode('utf-8')):
+        return jsonify({"message": "Invalid email or password"}), 401
+
+    token = jwt.encode({
+        "user_id": user["user_id"],
+        "name": f"{user['firstName']} {user['lastName']}",
+        "email": user["email"],
+        "role": user["role"],
+        "gender": user["gender"],
+        "address": user["address"],
+        "pincode": user["pincode"],
+        "image": user.get("image"),
+        "exp": datetime.datetime.utcnow() + datetime.timedelta(hours=1)
+    }, SECRET_KEY, algorithm="HS256")
+
+    return jsonify({"message": "Login successful", "token": token}), 200
+
+# ------------------ GET USER DETAILS ------------------
+@app.route('/userDetails', methods=['GET'])
+def get_user_details():
+    user_id = request.args.get('UserCode')
+    if not user_id:
+        return jsonify({"message": "user_id (UserCode) is required"}), 400
+
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    cursor.execute("""
+        SELECT user_id, firstName, lastName, role, email, mobile, gender, address, pincode, image
+        FROM users WHERE user_id = %s
+    """, (user_id,))
+    user = cursor.fetchone()
+    cursor.close()
+    conn.close()
+
+    if not user:
+        return jsonify({"message": "User not found"}), 404
+
+    user["name"] = f"{user['firstName']} {user['lastName']}"
+    return jsonify({"message": "User details fetched successfully", "user": [user]}), 200
+
+# ------------------ UPDATE USER ------------------
+@app.route('/updateUser', methods=['PUT'])
+def update_user():
+    data = request.get_json()
+    user_id = data.get('user_id')
+    if not user_id:
+        return jsonify({"message": "user_id (UserCode) is required"}), 400
+
+    allowed_fields = ['firstName', 'lastName', 'role', 'email', 'mobile', 'gender', 'address', 'pincode', 'password']
+    update_fields = {key: value for key, value in data.items() if key in allowed_fields and value}
+    if not update_fields:
+        return jsonify({"message": "No valid fields to update"}), 400
+
+    if 'password' in update_fields:
+        update_fields['password'] = bcrypt.hashpw(update_fields['password'].encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+
+    set_clause = ", ".join([f"{key}=%s" for key in update_fields.keys()])
+    values = list(update_fields.values())
+    values.append(user_id)
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(f"UPDATE users SET {set_clause} WHERE user_id = %s", tuple(values))
+        conn.commit()
+        if cursor.rowcount == 0:
+            return jsonify({"message": "User not found"}), 404
+        return jsonify({"message": "User updated successfully"}), 200
+    except mysql.connector.Error as err:
+        return jsonify({"message": f"Database error: {err}"}), 500
+    finally:
+        cursor.close()
+        conn.close()
+
+# ------------------ Serve Uploaded Images ------------------
+@app.route('/uploads/<filename>')
+def serve_image(filename):
+    return send_from_directory(UPLOAD_FOLDER, filename)
+
+# ------------------ Run Server ------------------
+if __name__ == '__main__':
+    app.run(debug=True)
